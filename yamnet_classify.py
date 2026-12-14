@@ -1,7 +1,7 @@
 """YAMNet TFLite audio classifier for dog bark detection.
 
 Uses the YAMNet model (521 AudioSet classes) to classify short audio clips.
-Dog-related classes (indices 70-75): Bark, Yip, Howl, Bow-wow, Growling, Whimper.
+Dog-related classes (indices 69-75): Dog, Bark, Yip, Howl, Bow-wow, Growling, Whimper.
 """
 
 import csv
@@ -19,7 +19,7 @@ MODEL_PATH = os.environ.get("YAMNET_MODEL_PATH", "/app/yamnet.tflite")
 CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH", "/app/yamnet_class_map.csv")
 
 YAMNET_SAMPLE_RATE = 16000
-DOG_CLASS_INDICES = {70, 71, 72, 73, 74, 75}
+DOG_CLASS_INDICES = {69, 70, 71, 72, 73, 74, 75}
 DOG_CONFIDENCE_THRESHOLD = 0.25
 
 
@@ -105,14 +105,25 @@ def is_dog_barking(wav_path):
         scores = interpreter.get_tensor(output_details[0]["index"])
         all_scores.append(scores)
 
-    avg_scores = np.mean(np.concatenate(all_scores, axis=0), axis=0)
+    is_dog, top_idx, top_confidence, dog_confidence = score_clip(np.concatenate(all_scores, axis=0))
+    top_class = class_names.get(top_idx, f"class_{top_idx}")
+    return is_dog, top_class, top_confidence, dog_confidence
+
+
+def score_clip(window_scores):
+    """Turn per-window YAMNet scores (num_windows x 521) into a verdict.
+
+    Returns (is_dog, top_class_index, top_confidence, dog_confidence).
+    """
+    avg_scores = np.mean(window_scores, axis=0)
 
     top_idx = int(np.argmax(avg_scores))
-    top_class = class_names.get(top_idx, f"class_{top_idx}")
     top_confidence = float(avg_scores[top_idx])
 
-    dog_confidence = float(max(avg_scores[i] for i in DOG_CLASS_INDICES if i < len(avg_scores)))
+    # A bark lasts about a second, so judge it by its strongest window:
+    # averaging over the whole 8 s clip let the silence around it drown it out.
+    dog_confidence = float(np.max(window_scores[:, sorted(DOG_CLASS_INDICES)]))
 
     is_dog = dog_confidence >= DOG_CONFIDENCE_THRESHOLD
 
-    return is_dog, top_class, top_confidence, dog_confidence
+    return is_dog, top_idx, top_confidence, dog_confidence
