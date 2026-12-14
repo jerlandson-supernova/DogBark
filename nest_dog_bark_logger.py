@@ -278,9 +278,12 @@ class AudioClassifier:
             if wav_path is None:
                 return "Sound Detected", "Audio capture failed after retries", ""
 
-            is_dog, top_class, top_conf, dog_conf = is_dog_barking(wav_path)
-            notes = f"YAMNet: {top_class} ({top_conf:.0%}), dog_score={dog_conf:.0%}"
-            logger.info("YAMNet result: is_dog=%s, top=%s (%.2f), dog_score=%.2f", is_dog, top_class, top_conf, dog_conf)
+            is_dog, top_class, top_conf, dog_conf, dog_windows = is_dog_barking(wav_path)
+            notes = f"YAMNet: {top_class} ({top_conf:.0%}), dog_score={dog_conf:.0%}, dog_windows={dog_windows}"
+            logger.info(
+                "YAMNet result: is_dog=%s, top=%s (%.2f), dog_score=%.2f, dog_windows=%d",
+                is_dog, top_class, top_conf, dog_conf, dog_windows,
+            )
 
             audio_url = ""
             if is_dog:

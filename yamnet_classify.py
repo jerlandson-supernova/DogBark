@@ -20,7 +20,11 @@ CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH", "/app/yamnet_class_map.
 
 YAMNET_SAMPLE_RATE = 16000
 DOG_CLASS_INDICES = {69, 70, 71, 72, 73, 74, 75}
-DOG_CONFIDENCE_THRESHOLD = 0.25
+# A window counts as dog sound when a dog class reaches this score, and a clip
+# is a bark when at least MIN_DOG_WINDOWS windows do. Barking spans several
+# ~1 s windows; other animals (pig, cat, rooster) can spike a single one.
+DOG_CONFIDENCE_THRESHOLD = 0.35
+MIN_DOG_WINDOWS = 2
 
 
 def _load_model():
@@ -70,7 +74,7 @@ def _read_wav_as_float(wav_path):
 def is_dog_barking(wav_path):
     """Classify audio and check for dog-related sounds.
 
-    Returns (is_dog, top_class_name, top_confidence, dog_confidence).
+    Returns (is_dog, top_class_name, top_confidence, dog_confidence, dog_windows).
     """
     interpreter = _load_model()
     class_names = _load_class_names()
@@ -105,25 +109,27 @@ def is_dog_barking(wav_path):
         scores = interpreter.get_tensor(output_details[0]["index"])
         all_scores.append(scores)
 
-    is_dog, top_idx, top_confidence, dog_confidence = score_clip(np.concatenate(all_scores, axis=0))
+    is_dog, top_idx, top_confidence, dog_confidence, dog_windows = score_clip(np.concatenate(all_scores, axis=0))
     top_class = class_names.get(top_idx, f"class_{top_idx}")
-    return is_dog, top_class, top_confidence, dog_confidence
+    return is_dog, top_class, top_confidence, dog_confidence, dog_windows
 
 
 def score_clip(window_scores):
     """Turn per-window YAMNet scores (num_windows x 521) into a verdict.
 
-    Returns (is_dog, top_class_index, top_confidence, dog_confidence).
+    Returns (is_dog, top_class_index, top_confidence, dog_confidence, dog_windows).
     """
     avg_scores = np.mean(window_scores, axis=0)
 
     top_idx = int(np.argmax(avg_scores))
     top_confidence = float(avg_scores[top_idx])
 
-    # A bark lasts about a second, so judge it by its strongest window:
-    # averaging over the whole 8 s clip let the silence around it drown it out.
-    dog_confidence = float(np.max(window_scores[:, sorted(DOG_CLASS_INDICES)]))
+    # Judge each window on its own: averaging over the whole clip let the
+    # silence around a bark drown it out.
+    per_window_dog = window_scores[:, sorted(DOG_CLASS_INDICES)].max(axis=1)
+    dog_confidence = float(per_window_dog.max())
+    dog_windows = int((per_window_dog >= DOG_CONFIDENCE_THRESHOLD).sum())
 
-    is_dog = dog_confidence >= DOG_CONFIDENCE_THRESHOLD
+    is_dog = dog_windows >= MIN_DOG_WINDOWS
 
-    return is_dog, top_idx, top_confidence, dog_confidence
+    return is_dog, top_idx, top_confidence, dog_confidence, dog_windows

@@ -272,11 +272,19 @@ Dog-related classes monitored (indices 69-75):
 | 74 | Growling |
 | 75 | Whimper |
 
-YAMNet scores the 8-second clip in windows of about one second each. An event is classified as
-**Dog Barking** if any dog-related class reaches the confidence threshold (default 0.25) in any
-single window, so a one-second bark counts even when the rest of the clip is quiet. The
-`dog_score` in the Notes column is that peak score; the top class is averaged over the whole clip.
-The threshold can be adjusted in `yamnet_classify.py` via the `DOG_CONFIDENCE_THRESHOLD` constant.
+YAMNet scores the clip in windows of about one second each. A window counts as dog sound when
+any dog-related class reaches 0.35 in it, and an event is classified as **Dog Barking** when at
+least 2 windows do. Each window is judged on its own, so barking is caught even when most of the
+clip is quiet; requiring two windows keeps out other animals, which can spike a single window.
+The Notes column shows the top class (averaged over the whole clip), `dog_score` (the highest
+dog-class score in any window) and `dog_windows` (how many windows reached 0.35). Both settings
+are constants in `yamnet_classify.py`: `DOG_CONFIDENCE_THRESHOLD` and `MIN_DOG_WINDOWS`.
+
+The rule was checked against the 9 bark clips this camera recorded (all 9 detected) and a subset
+of the [ESC-50](https://github.com/karolpiczak/ESC-50) labelled sound set: 35 of 40 dog clips
+detected (the 5 misses are single barks) and 0 of 420 other sounds, including 180 clips of other
+animals. The earlier rule, which averaged the dog score over the whole capture, detected 6 of
+the 40 dog clips once they were padded to the length of a camera capture.
 
 The class list (`yamnet_class_map.csv`) is committed to this repo, copied from
 [tensorflow/models](https://github.com/tensorflow/models/blob/master/research/audioset/yamnet/yamnet_class_map.csv)
@@ -294,6 +302,8 @@ pytest
 The tests cover session tracking on the Summary tab, skipping repeat Pub/Sub deliveries, and
 bark scoring. They fake the camera and the Sheets API, so they need no credentials. The two tests
 in `tests/test_yamnet_model.py` run the real model and are skipped if `yamnet.tflite` is missing.
+To check real recordings too, set `BARK_CLIPS_DIR` to a folder of WAV clips that are known barks
+(for example ones downloaded from the Audio URL column); each must classify as a bark.
 Use Python 3.11, as the container does: `tflite-runtime` has no wheels for newer versions.
 
 ## Environment variables
