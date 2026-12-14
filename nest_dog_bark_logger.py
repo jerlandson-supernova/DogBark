@@ -5,7 +5,9 @@ import math
 import os
 import subprocess
 import tempfile
-from datetime import datetime
+import threading
+from collections import OrderedDict
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -54,6 +56,12 @@ LOCAL_TZ = ZoneInfo("America/Los_Angeles")
 # If two bark events are less than this many minutes apart, they belong
 # to the same barking session; otherwise a new session row is created
 SESSION_GAP_MINUTES = 5
+
+# ---------------------------------------------------------------------------
+# Duplicate deliveries
+# ---------------------------------------------------------------------------
+# How many recent event IDs to remember when skipping Pub/Sub redeliveries
+RECENT_EVENTS_MAX = 1000
 
 # ---------------------------------------------------------------------------
 # SDM API
@@ -270,9 +278,12 @@ class AudioClassifier:
             if wav_path is None:
                 return "Sound Detected", "Audio capture failed after retries", ""
 
-            is_dog, top_class, top_conf, dog_conf = is_dog_barking(wav_path)
-            notes = f"YAMNet: {top_class} ({top_conf:.0%}), dog_score={dog_conf:.0%}"
-            logger.info("YAMNet result: is_dog=%s, top=%s (%.2f), dog_score=%.2f", is_dog, top_class, top_conf, dog_conf)
+            is_dog, top_class, top_conf, dog_conf, dog_windows = is_dog_barking(wav_path)
+            notes = f"YAMNet: {top_class} ({top_conf:.0%}), dog_score={dog_conf:.0%}, dog_windows={dog_windows}"
+            logger.info(
+                "YAMNet result: is_dog=%s, top=%s (%.2f), dog_score=%.2f, dog_windows=%d",
+                is_dog, top_class, top_conf, dog_conf, dog_windows,
+            )
 
             audio_url = ""
             if is_dog:
@@ -399,53 +410,93 @@ class SheetLogger:
         """
         spreadsheet = gc.open_by_key(SPREADSHEET_ID)
         self._ensure_summary_sheet(spreadsheet)
-        ws = spreadsheet.worksheet(SUMMARY_SHEET_NAME)
+        self.record_bark(spreadsheet.worksheet(SUMMARY_SHEET_NAME), timestamp_utc)
 
+    def record_bark(self, ws, timestamp_utc):
+        """Add one bark to the Summary worksheet's session rows (columns A-F)."""
         local_dt = self._utc_to_local(timestamp_utc)
-        local_date = local_dt.strftime("%Y-%m-%d")
         local_time = local_dt.strftime("%-I:%M %p")
-        iso_week = f"{local_dt.isocalendar()[0]}-W{local_dt.isocalendar()[1]:02d}"
 
+        # Find the last session by column A alone: the helper formulas, or
+        # rows an older version wrote to K:P, can run further down the sheet.
         all_values = ws.get_all_values()
-        data_rows = [r for r in all_values[1:] if r[0]] if len(all_values) > 1 else []
+        last_row_idx = 1
+        for idx, row in enumerate(all_values[1:], start=2):
+            if row and row[0]:
+                last_row_idx = idx
+        last_row = all_values[last_row_idx - 1] if last_row_idx > 1 else None
+        bounds = self._session_bounds(last_row) if last_row else None
 
-        extend_session = False
-        if data_rows:
-            last_row = data_rows[-1]
-            last_row_idx = len(all_values)
-            try:
-                last_end_dt = datetime.strptime(
-                    f"{last_row[0]} {last_row[2]}", "%Y-%m-%d %I:%M %p"
-                ).replace(tzinfo=LOCAL_TZ)
-                gap = (local_dt - last_end_dt).total_seconds() / 60.0
-                if gap < SESSION_GAP_MINUTES:
-                    extend_session = True
-            except (ValueError, IndexError):
-                pass
-
-        if extend_session:
-            start_str = last_row[1]
-            start_dt = datetime.strptime(
-                f"{last_row[0]} {start_str}", "%Y-%m-%d %I:%M %p"
-            ).replace(tzinfo=LOCAL_TZ)
-            duration = max(1, math.ceil((local_dt - start_dt).total_seconds() / 60.0))
+        if bounds and (local_dt - bounds[1]).total_seconds() / 60.0 < SESSION_GAP_MINUTES:
+            row_idx = last_row_idx
+            duration = max(1, math.ceil((local_dt - bounds[0]).total_seconds() / 60.0))
             bark_count = int(last_row[4]) + 1 if last_row[4].isdigit() else 2
-
-            ws.update(
-                f"A{last_row_idx}:F{last_row_idx}",
-                [[last_row[0], start_str, local_time, duration, bark_count, last_row[5]]],
-                value_input_option="USER_ENTERED",
-            )
+            values = [last_row[0], last_row[1], local_time, duration, bark_count, last_row[5]]
             logger.info(
                 "Extended session: %s %s-%s (%d min, %d barks)",
-                last_row[0], start_str, local_time, duration, bark_count,
+                last_row[0], last_row[1], local_time, duration, bark_count,
             )
         else:
-            ws.append_row(
-                [local_date, local_time, local_time, 1, 1, iso_week],
-                value_input_option="USER_ENTERED",
-            )
-            logger.info("New session: %s %s", local_date, local_time)
+            row_idx = last_row_idx + 1
+            iso_year, iso_week, _ = local_dt.isocalendar()
+            values = [local_dt.strftime("%Y-%m-%d"), local_time, local_time, 1, 1, f"{iso_year}-W{iso_week:02d}"]
+            logger.info("New session: %s %s", values[0], local_time)
+
+        # Write an explicit range: append_row lets the Sheets API choose the
+        # columns, and it put sessions in K:P instead of A:F.
+        ws.update(
+            range_name=f"A{row_idx}:F{row_idx}",
+            values=[values],
+            value_input_option="USER_ENTERED",
+        )
+
+    @staticmethod
+    def _session_bounds(row):
+        """Return a session row's (start, end) as local datetimes, or None if unreadable.
+        The row's date is the day the session started, so an end time earlier
+        than the start time means the session ran past midnight.
+        """
+        try:
+            start = datetime.strptime(f"{row[0]} {row[1]}", "%Y-%m-%d %I:%M %p").replace(tzinfo=LOCAL_TZ)
+            end = datetime.strptime(f"{row[0]} {row[2]}", "%Y-%m-%d %I:%M %p").replace(tzinfo=LOCAL_TZ)
+        except (ValueError, IndexError):
+            return None
+        if end < start:
+            end += timedelta(days=1)
+        return start, end
+
+
+# ===========================================================================
+# RecentEvents -- skips Pub/Sub redeliveries of an event already handled
+# ===========================================================================
+class RecentEvents:
+    """Event IDs this container has handled or is handling.
+
+    Pub/Sub delivers at least once, and redelivers when a sound event's
+    audio capture runs past the ack deadline, so the same event can arrive
+    several times, even while its first delivery is still being processed.
+    The service runs as a single instance, so an in-memory set catches them.
+    """
+
+    def __init__(self, max_size=RECENT_EVENTS_MAX):
+        self._lock = threading.Lock()
+        self._ids = OrderedDict()
+        self._max_size = max_size
+
+    def claim(self, key):
+        """Remember key and return True, or return False if it was already claimed."""
+        with self._lock:
+            if key in self._ids:
+                return False
+            self._ids[key] = None
+            if len(self._ids) > self._max_size:
+                self._ids.popitem(last=False)
+            return True
+
+    def release(self, key):
+        """Forget key, so a later delivery of it is processed."""
+        with self._lock:
+            self._ids.pop(key, None)
 
 
 # ===========================================================================
@@ -454,6 +505,7 @@ class SheetLogger:
 sdm_client = SDMClient()
 audio_classifier = AudioClassifier(sdm_client)
 sheet_logger = SheetLogger(sdm_client)
+recent_events = RecentEvents()
 
 
 # ===========================================================================
@@ -492,25 +544,44 @@ def process_sdm_event(envelope):
             continue
 
         event_id = event_data.get("eventId", "")
-        session_id = event_data.get("eventSessionId", "")
-        camera_name = sdm_client.get_camera_name(device_path, creds)
+        claim = (event_key, event_id)
+        if event_id and not recent_events.claim(claim):
+            logger.info("Skipping repeat delivery of %s %s", event_key, event_id)
+            continue
 
-        audio_url = ""
-        notes = ""
-        if event_key == SOUND_EVENT_KEY:
-            event_label, notes, audio_url = audio_classifier.classify(device_path, creds, timestamp)
-        else:
-            event_label = EVENT_LABELS.get(event_key, event_key)
+        try:
+            _log_event(device_path, event_key, event_data, timestamp, creds)
+        except Exception:
+            # Forget the event so Pub/Sub's retry of this failed delivery is handled.
+            if event_id:
+                recent_events.release(claim)
+            raise
 
-        row = [timestamp, camera_name, event_label, event_id, session_id, audio_url, notes]
-        gc = sheet_logger.append_event(row)
-        logger.info("Logged %s from %s at %s", event_label, camera_name, timestamp)
 
-        if event_label == "Dog Barking":
-            try:
-                sheet_logger.update_session(gc, timestamp)
-            except Exception:
-                logger.exception("Failed to update summary session")
+def _log_event(device_path, event_key, event_data, timestamp, creds):
+    """Classify one SDM event if it is a sound, then log it to the sheet."""
+    camera_name = sdm_client.get_camera_name(device_path, creds)
+
+    audio_url = ""
+    notes = ""
+    if event_key == SOUND_EVENT_KEY:
+        event_label, notes, audio_url = audio_classifier.classify(device_path, creds, timestamp)
+    else:
+        event_label = EVENT_LABELS.get(event_key, event_key)
+
+    row = [
+        timestamp, camera_name, event_label,
+        event_data.get("eventId", ""), event_data.get("eventSessionId", ""),
+        audio_url, notes,
+    ]
+    gc = sheet_logger.append_event(row)
+    logger.info("Logged %s from %s at %s", event_label, camera_name, timestamp)
+
+    if event_label == "Dog Barking":
+        try:
+            sheet_logger.update_session(gc, timestamp)
+        except Exception:
+            logger.exception("Failed to update summary session")
 
 
 # ===========================================================================

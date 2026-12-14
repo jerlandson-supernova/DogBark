@@ -4,3 +4,5 @@ token.json
 __pycache__/
 *.pyc
 venv/
+yamnet.tflite
+.pytest_cache/

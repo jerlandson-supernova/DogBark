@@ -8,9 +8,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 ADD https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite yamnet.tflite
-ADD https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv yamnet_class_map.csv
 
-COPY nest_dog_bark_logger.py yamnet_classify.py ./
+COPY nest_dog_bark_logger.py yamnet_classify.py yamnet_class_map.csv ./
 
 ENV PORT=8080
 
