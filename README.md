@@ -121,9 +121,12 @@ a structured Google Sheet with session tracking and trend charts.
 .
 ├── nest_dog_bark_logger.py   # Flask app: SDMClient, AudioClassifier, SheetLogger classes
 ├── yamnet_classify.py        # YAMNet TFLite inference for dog bark detection
+├── yamnet_class_map.csv      # YAMNet's 521 class names
 ├── auth_setup.py             # One-time local script for OAuth consent flow
 ├── Dockerfile                # Container: Python 3.11, FFmpeg, YAMNet model
 ├── requirements.txt          # Python dependencies
+├── requirements-dev.txt      # Adds pytest
+├── tests/                    # pytest suite
 ├── credentials.json          # OAuth client credentials (git-ignored)
 ├── .env                      # Local environment variables (git-ignored)
 └── .gitignore
@@ -257,10 +260,11 @@ Call `devices.list` once to start SDM event flow (the `auth_setup.py` script doe
 YAMNet is a pre-trained MobileNet-v1 model that classifies 521 audio event types from the
 AudioSet corpus. The TFLite model (~3.7 MB) runs inference on 16 kHz mono audio.
 
-Dog-related classes monitored (indices 70-75):
+Dog-related classes monitored (indices 69-75):
 
 | Index | Class |
 |-------|-------|
+| 69 | Dog |
 | 70 | Bark |
 | 71 | Yip |
 | 72 | Howl |
@@ -268,9 +272,29 @@ Dog-related classes monitored (indices 70-75):
 | 74 | Growling |
 | 75 | Whimper |
 
-An event is classified as **Dog Barking** if any dog-related class scores above the confidence
-threshold (default 0.25). The threshold can be adjusted in `yamnet_classify.py` via the
-`DOG_CONFIDENCE_THRESHOLD` constant.
+YAMNet scores the 8-second clip in windows of about one second each. An event is classified as
+**Dog Barking** if any dog-related class reaches the confidence threshold (default 0.25) in any
+single window, so a one-second bark counts even when the rest of the clip is quiet. The
+`dog_score` in the Notes column is that peak score; the top class is averaged over the whole clip.
+The threshold can be adjusted in `yamnet_classify.py` via the `DOG_CONFIDENCE_THRESHOLD` constant.
+
+The class list (`yamnet_class_map.csv`) is committed to this repo, copied from
+[tensorflow/models](https://github.com/tensorflow/models/blob/master/research/audioset/yamnet/yamnet_class_map.csv)
+(Apache 2.0), so builds don't depend on that repo's `master` branch.
+
+## Tests
+
+```bash
+python3.11 -m venv venv && source venv/bin/activate
+pip install -r requirements-dev.txt
+curl -o yamnet.tflite https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite
+pytest
+```
+
+The tests cover session tracking on the Summary tab, skipping repeat Pub/Sub deliveries, and
+bark scoring. They fake the camera and the Sheets API, so they need no credentials. The two tests
+in `tests/test_yamnet_model.py` run the real model and are skipped if `yamnet.tflite` is missing.
+Use Python 3.11, as the container does: `tflite-runtime` has no wheels for newer versions.
 
 ## Environment variables
 
@@ -299,7 +323,13 @@ API usage are similarly minimal. The only fixed cost is the $5 one-time Device A
 - Audio classification depends on the RTSP stream being available. If the camera is offline or
   the stream fails, the event is logged as "Sound Detected" with a note that audio capture failed.
 - The OAuth refresh token must be used within 6 months or Google may revoke it. Each Cloud Run
-  invocation refreshes the access token, which keeps the refresh token alive.
+  invocation refreshes the access token, which keeps the refresh token alive. If the OAuth consent
+  screen's publishing status is "Testing", Google expires refresh tokens after 7 days; set it to
+  "In production" before running `auth_setup.py`.
+- Audio is captured after SDM reports the sound, a few seconds late (longer after a cold start), so
+  a short bark can be over before recording starts. Barks that continue are caught.
+- Pub/Sub can deliver an event more than once. Repeat deliveries are skipped by event ID while the
+  Cloud Run instance stays up (`--max-instances=1` keeps it to one instance).
 - SDM may suppress rapid repeated similar events (event filtering).
 - Session gap threshold is 5 minutes by default. Adjust `SESSION_GAP_MINUTES` in
   `nest_dog_bark_logger.py` if needed.

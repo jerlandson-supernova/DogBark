@@ -130,7 +130,7 @@ def setup_sheet_headers(access_token):
         print("Sheet headers already exist, skipping.")
         return
 
-    header_row = [["Timestamp (UTC)", "Camera Name", "Event Type", "Event ID", "Event Session ID", "Image URL", "Notes"]]
+    header_row = [["Timestamp (UTC)", "Camera Name", "Event Type", "Event ID", "Event Session ID", "Audio URL", "Notes"]]
     update_url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/{SHEET_NAME}!A1:G1?valueInputOption=USER_ENTERED"
     resp = requests.put(update_url, headers={**headers, "Content-Type": "application/json"}, json={"values": header_row})
     if resp.status_code == 200:
